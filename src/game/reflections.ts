@@ -57,28 +57,49 @@ export const PuddleReflectorShader = {
       float mask = texture2D( tMask, vUv ).r;
       if ( mask < 0.012 ) discard;
 
-      // Combine directional breeze waves + 4 staggered expanding raindrop ripple rings
+      // Analytical breeze waves + 4 staggered expanding raindrop ripple rings (single pass, 3x faster!)
       vec2 p = vWorldPos.xz;
+      vec2 grad = vec2( 0.0 );
       float h = 0.0;
-      float eps = 0.06;
 
-      // Helper evaluated via inline macro for crisp analytical wave normals
-      #define WAVE_H(q) ( \
-        sin( (q).x * 2.9 + (q).y * 1.7 + uTime * 1.45 ) * 0.34 + \
-        cos( (q).x * 2.1 - (q).y * 3.3 - uTime * 1.15 ) * 0.28 + \
-        sin( (q).x * 6.2 - (q).y * 4.8 + uTime * 2.1 ) * 0.14 + \
-        sin( length( (q) - vec2( 9.8, -14.1 ) ) * 9.5 - uTime * 4.6 ) * exp( -length( (q) - vec2( 9.8, -14.1 ) ) * 0.82 ) * ( 0.5 + 0.5 * sin( uTime * 1.1 ) ) * 0.55 + \
-        sin( length( (q) - vec2( 7.6, -16.8 ) ) * 10.5 - ( uTime + 1.7 ) * 4.8 ) * exp( -length( (q) - vec2( 7.6, -16.8 ) ) * 0.9 ) * ( 0.5 + 0.5 * sin( uTime * 0.95 + 1.9 ) ) * 0.48 + \
-        sin( length( (q) - vec2( 12.2, -15.4 ) ) * 9.0 - ( uTime + 3.1 ) * 4.4 ) * exp( -length( (q) - vec2( 12.2, -15.4 ) ) * 0.85 ) * ( 0.5 + 0.5 * sin( uTime * 1.2 + 3.4 ) ) * 0.48 + \
-        sin( length( (q) - vec2( 8.9, -18.5 ) ) * 11.0 - ( uTime + 4.3 ) * 5.0 ) * exp( -length( (q) - vec2( 8.9, -18.5 ) ) * 0.95 ) * ( 0.5 + 0.5 * sin( uTime * 0.88 + 4.7 ) ) * 0.42 \
-      )
+      // Breeze wave 1
+      float p1 = p.x * 2.9 + p.y * 1.7 + uTime * 1.45;
+      float c1 = cos( p1 ) * 0.34;
+      h += sin( p1 ) * 0.34;
+      grad += vec2( 2.9, 1.7 ) * c1;
 
-      h = WAVE_H( p );
-      float hx = WAVE_H( p + vec2( eps, 0.0 ) );
-      float hz = WAVE_H( p + vec2( 0.0, eps ) );
-      #undef WAVE_H
+      // Breeze wave 2
+      float p2 = p.x * 2.1 - p.y * 3.3 - uTime * 1.15;
+      float s2 = -sin( p2 ) * 0.28;
+      h += cos( p2 ) * 0.28;
+      grad += vec2( 2.1, -3.3 ) * s2;
 
-      vec2 grad = vec2( hx - h, hz - h ) / eps;
+      // Fine breeze chop 3
+      float p3 = p.x * 6.2 - p.y * 4.8 + uTime * 2.1;
+      float c3 = cos( p3 ) * 0.14;
+      h += sin( p3 ) * 0.14;
+      grad += vec2( 6.2, -4.8 ) * c3;
+
+      // Raindrop ripple ring helper (exact derivative of A * sin(d*f - ph) * exp(-d*decay))
+      #define ADD_RIPPLE(center, freq, speed, decay, tOff, envFreq, envOff, amp) { \
+        vec2 dv = p - (center); \
+        float d = length( dv ); \
+        float env = exp( -d * (decay) ) * ( 0.5 + 0.5 * sin( uTime * (envFreq) + (envOff) ) ) * (amp); \
+        if ( env > 0.002 ) { \
+          float ph = d * (freq) - ( uTime + (tOff) ) * (speed); \
+          float sr = sin( ph ); \
+          float cr = cos( ph ); \
+          h += sr * env; \
+          float dhd = env * ( (freq) * cr - (decay) * sr ); \
+          grad += ( dv / max( d, 0.001 ) ) * dhd; \
+        } \
+      }
+      ADD_RIPPLE( vec2( 9.8, -14.1 ),  9.5, 4.6, 0.82, 0.0, 1.10, 0.0, 0.55 )
+      ADD_RIPPLE( vec2( 7.6, -16.8 ), 10.5, 4.8, 0.90, 1.7, 0.95, 1.9, 0.48 )
+      ADD_RIPPLE( vec2( 12.2, -15.4 ), 9.0, 4.4, 0.85, 3.1, 1.20, 3.4, 0.48 )
+      ADD_RIPPLE( vec2( 8.9, -18.5 ), 11.0, 5.0, 0.95, 4.3, 0.88, 4.7, 0.42 )
+      #undef ADD_RIPPLE
+
       vec2 ripple = grad * 0.0028 * mask;
 
       vec4 projUv = vProjUv;
@@ -293,6 +314,7 @@ export function guardReflectors(items: GuardedReflector[]): void {
   let isRendering = false;
   const originals = items.map((it) => it.reflector.onBeforeRender);
   const allReflectors = items.map((it) => it.reflector);
+  const prevVis: boolean[] = new Array(allReflectors.length).fill(true);
 
   items.forEach((item, idx) => {
     const orig = originals[idx];
@@ -313,8 +335,8 @@ export function guardReflectors(items: GuardedReflector[]): void {
       if (distSq > maxDistSq) return;
 
       isRendering = true;
-      const prevVis = allReflectors.map((r) => r.visible);
       for (let i = 0; i < allReflectors.length; i++) {
+        prevVis[i] = allReflectors[i].visible;
         if (allReflectors[i] !== self) {
           allReflectors[i].visible = false;
         }

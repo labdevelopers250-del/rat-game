@@ -1,6 +1,5 @@
 import * as THREE from 'three';
 import { Reflector } from 'three/addons/objects/Reflector.js';
-import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 import {
   CAGE_POS,
   CAR_POS,
@@ -598,27 +597,60 @@ export function createPlayerModel(
   };
 }
 
-export function createTrapModel(): TrapRig {
-  const group = new THREE.Group();
-  const baseMat = makeMat(0xa6713c, 0.82, 0.02, true);
-  const brassMat = makeMat(0xd4a442, 0.25, 0.85, false);
-  const cheeseMat = makeMat(0xf7c531, 0.62, 0.0, true);
+// Shared immutable resources for dynamically spawned cheese traps (zero leak, fewer shader binds)
+let _trapCache: {
+  baseGeo: THREE.BoxGeometry;
+  plateGeo: THREE.BoxGeometry;
+  cheeseGeo: THREE.ConeGeometry;
+  barGeo: THREE.TorusGeometry;
+  ringGeo: THREE.RingGeometry;
+  puffGeos: THREE.SphereGeometry[];
+  baseMat: THREE.MeshStandardMaterial;
+  brassMat: THREE.MeshStandardMaterial;
+  cheeseMat: THREE.MeshStandardMaterial;
+  puffMat: THREE.MeshBasicMaterial;
+} | null = null;
 
-  const base = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.08, 0.72), baseMat);
+function getTrapCache() {
+  if (_trapCache) return _trapCache;
+  const cheeseGeo = new THREE.ConeGeometry(0.18, 0.26, 3);
+  cheeseGeo.rotateX(Math.PI / 2);
+  cheeseGeo.scale(1, 0.65, 1);
+  _trapCache = {
+    baseGeo: new THREE.BoxGeometry(0.56, 0.08, 0.72),
+    plateGeo: new THREE.BoxGeometry(0.28, 0.03, 0.24),
+    cheeseGeo,
+    barGeo: new THREE.TorusGeometry(0.2, 0.022, 6, 12, Math.PI),
+    ringGeo: new THREE.RingGeometry(0.46, 0.54, 24),
+    puffGeos: [
+      new THREE.SphereGeometry(0.055, 6, 6),
+      new THREE.SphereGeometry(0.045, 6, 6),
+      new THREE.SphereGeometry(0.035, 6, 6),
+    ],
+    baseMat: makeMat(0xa6713c, 0.82, 0.02, true),
+    brassMat: makeMat(0xd4a442, 0.25, 0.85, false),
+    cheeseMat: makeMat(0xf7c531, 0.62, 0.0, true),
+    puffMat: new THREE.MeshBasicMaterial({ color: 0xffe07d, transparent: true, opacity: 0.7 }),
+  };
+  return _trapCache;
+}
+
+export function createTrapModel(): TrapRig {
+  const c = getTrapCache();
+  const group = new THREE.Group();
+
+  const base = new THREE.Mesh(c.baseGeo, c.baseMat);
   base.position.y = 0.04;
   base.castShadow = true;
   base.receiveShadow = true;
   group.add(base);
 
-  const plate = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.03, 0.24), brassMat);
+  const plate = new THREE.Mesh(c.plateGeo, c.brassMat);
   plate.position.set(0, 0.09, 0.16);
   group.add(plate);
 
   // Wedge of bright Swiss cheese
-  const cheeseGeo = new THREE.ConeGeometry(0.18, 0.26, 3);
-  cheeseGeo.rotateX(Math.PI / 2);
-  cheeseGeo.scale(1, 0.65, 1);
-  const cheese = new THREE.Mesh(cheeseGeo, cheeseMat);
+  const cheese = new THREE.Mesh(c.cheeseGeo, c.cheeseMat);
   cheese.position.set(0, 0.16, 0.16);
   cheese.castShadow = true;
   group.add(cheese);
@@ -626,16 +658,16 @@ export function createTrapModel(): TrapRig {
   // Spring bar pivot (snaps from -PI/2 back to +PI/2 front)
   const springBar = new THREE.Group();
   springBar.position.set(0, 0.09, -0.02);
-  const bar = new THREE.Mesh(new THREE.TorusGeometry(0.2, 0.022, 6, 12, Math.PI), brassMat);
+  const bar = new THREE.Mesh(c.barGeo, c.brassMat);
   bar.rotation.y = Math.PI / 2;
   bar.scale.set(1.25, 1.0, 1.0);
   springBar.add(bar);
   springBar.rotation.x = -0.25;
   group.add(springBar);
 
-  // Subtle floor ring indicator
+  // Subtle floor ring indicator (per-trap material so sprung traps turn red independently)
   const ring = new THREE.Mesh(
-    new THREE.RingGeometry(0.46, 0.54, 24),
+    c.ringGeo,
     new THREE.MeshBasicMaterial({
       color: 0xf4c542,
       side: THREE.DoubleSide,
@@ -650,9 +682,8 @@ export function createTrapModel(): TrapRig {
 
   // Floating cheese aroma dots
   const aromaGroup = new THREE.Group();
-  const puffMat = new THREE.MeshBasicMaterial({ color: 0xffe07d, transparent: true, opacity: 0.7 });
   for (let i = 0; i < 3; i++) {
-    const p = new THREE.Mesh(new THREE.SphereGeometry(0.055 - i * 0.01, 6, 6), puffMat);
+    const p = new THREE.Mesh(c.puffGeos[i], c.puffMat);
     p.position.set(Math.sin(i * 2.1) * 0.14, 0.35 + i * 0.22, 0.15 + Math.cos(i * 2.1) * 0.1);
     aromaGroup.add(p);
   }
@@ -775,9 +806,6 @@ function createTableAndChairs(
 }
 
 export function buildHouseScene(maxAniso: number, isSoftwareGl = false): HouseBuildResult {
-  if (!isSoftwareGl) {
-    RectAreaLightUniformsLib.init();
-  }
   const group = new THREE.Group();
   const candleLights: THREE.PointLight[] = [];
   const geometries: THREE.BufferGeometry[] = [];
@@ -786,10 +814,10 @@ export function buildHouseScene(maxAniso: number, isSoftwareGl = false): HouseBu
   const fireMeshes: THREE.Mesh[] = [];
   const sabotageRigs = new Map<string, SabotageRig>();
   const reflectors: GuardedReflector[] = [];
-  const reflRes = isSoftwareGl ? 256 : 1024;
+  const reflRes = isSoftwareGl ? 256 : 512;
   const woodSize = isSoftwareGl ? 512 : 1024;
   const floorTexSize = isSoftwareGl ? 256 : 1024;
-  const propTexSize = isSoftwareGl ? 256 : 1024;
+  const propTexSize = isSoftwareGl ? 256 : 512;
   const marbleSize = isSoftwareGl ? 256 : 1024;
   const mudTexSize = isSoftwareGl ? 512 : 1024;
   const carTexW = isSoftwareGl ? 512 : 1024;
@@ -1276,7 +1304,7 @@ export function buildHouseScene(maxAniso: number, isSoftwareGl = false): HouseBu
     textureHeight: reflRes,
     color: 0x241c14,
     shader: PuddleReflectorShader,
-    multisample: isSoftwareGl ? 0 : 4,
+    multisample: 0,
   });
   puddleReflector.rotation.x = -Math.PI / 2;
   puddleReflector.position.set(puddleCX, puddleLevel, puddleCZ);
@@ -1290,7 +1318,7 @@ export function buildHouseScene(maxAniso: number, isSoftwareGl = false): HouseBu
   reflectors.push({
     reflector: puddleReflector,
     anchor: new THREE.Vector3(puddleCX, puddleLevel, puddleCZ),
-    maxDistance: 28,
+    maxDistance: 22,
   });
 
   // Glowing harvest moon with procedural lunar craters hovering above the Muddy Yard (reflected in puddles!)
@@ -1370,45 +1398,29 @@ export function buildHouseScene(maxAniso: number, isSoftwareGl = false): HouseBu
   );
   lanternHalo.scale.set(1.4, 1.4, 1);
   lanternGroup.add(lanternCap, lanternGlass, lanternHalo);
-  const porchLanternLight = new THREE.PointLight(0xffcb78, 18, 15, 1.8);
-  porchLanternLight.position.set(9.8, 2.85, -11.0);
-  if (!isSoftwareGl) {
-    porchLanternLight.castShadow = true;
-    porchLanternLight.shadow.mapSize.set(512, 512);
-    porchLanternLight.shadow.camera.near = 0.4;
-    porchLanternLight.shadow.camera.far = 14;
-    porchLanternLight.shadow.bias = -0.0008;
-    porchLanternLight.shadow.normalBias = 0.03;
-    porchLanternLight.shadow.radius = 2.0;
-  }
+  const porchLanternLight = new THREE.PointLight(0xffcf7e, 24, 22, 1.7);
+  porchLanternLight.position.set(9.8, 3.0, -11.4);
   group.add(carGroup, lanternGroup, porchLanternLight);
 
-  // Subtle moonlight pool fill over the car & puddles
-  const yardLight = new THREE.PointLight(0xffd28c, 12, 20, 1.65);
-  yardLight.position.set(9.8, 3.8, -13.6);
-  group.add(yardLight);
-
-  // Cozy warm exterior glowing windows flanking the front double doors (+ real RectAreaLight on GPUs!)
+  // Cozy warm exterior glowing windows flanking the front double doors
   const winGlowMat = new THREE.MeshBasicMaterial({ color: 0xffd788 });
+  const winPaneGeo = new THREE.PlaneGeometry(1.15, 1.35);
+  const winFrameGeo = new THREE.BoxGeometry(1.32, 1.52, 0.1);
+  const winBarVGeo = new THREE.BoxGeometry(0.08, 1.38, 0.12);
+  const winBarHGeo = new THREE.BoxGeometry(1.22, 0.08, 0.12);
+  geometries.push(winPaneGeo, winFrameGeo, winBarVGeo, winBarHGeo);
   materials.push(winGlowMat);
   [7.0, 12.6].forEach((wx) => {
-    const pane = new THREE.Mesh(new THREE.PlaneGeometry(1.15, 1.35), winGlowMat);
+    const pane = new THREE.Mesh(winPaneGeo, winGlowMat);
     pane.position.set(wx, 2.25, -10.25);
     pane.rotation.y = Math.PI;
-    const frame = new THREE.Mesh(new THREE.BoxGeometry(1.32, 1.52, 0.1), darkWoodMat);
+    const frame = new THREE.Mesh(winFrameGeo, darkWoodMat);
     frame.position.set(wx, 2.25, -10.21);
-    const barV = new THREE.Mesh(new THREE.BoxGeometry(0.08, 1.38, 0.12), darkWoodMat);
+    const barV = new THREE.Mesh(winBarVGeo, darkWoodMat);
     barV.position.set(wx, 2.25, -10.23);
-    const barH = new THREE.Mesh(new THREE.BoxGeometry(1.22, 0.08, 0.12), darkWoodMat);
+    const barH = new THREE.Mesh(winBarHGeo, darkWoodMat);
     barH.position.set(wx, 2.25, -10.23);
     group.add(frame, pane, barV, barH);
-
-    if (!isSoftwareGl) {
-      const areaLight = new THREE.RectAreaLight(0xffca72, 6.5, 1.2, 1.35);
-      areaLight.position.set(wx, 2.25, -10.35);
-      areaLight.lookAt(wx, 1.1, -18.0);
-      group.add(areaLight);
-    }
   });
 
   // Instanced outdoor grass tufts & weeds along fence posts & raised dry mud ridges
@@ -1817,11 +1829,11 @@ export function buildHouseScene(maxAniso: number, isSoftwareGl = false): HouseBu
   geometries.push(woodReflGeo);
   const woodReflector = new Reflector(woodReflGeo, {
     clipBias: 0.004,
-    textureWidth: isSoftwareGl ? 256 : 1024,
-    textureHeight: isSoftwareGl ? 256 : 1024,
+    textureWidth: isSoftwareGl ? 256 : 512,
+    textureHeight: isSoftwareGl ? 256 : 512,
     color: 0xf4dcba,
     shader: WoodGlossReflectorShader,
-    multisample: isSoftwareGl ? 0 : 4,
+    multisample: 0,
   });
   woodReflector.rotation.x = -Math.PI / 2;
   woodReflector.position.set(9.8, 0.007, -2.0);
@@ -1835,7 +1847,7 @@ export function buildHouseScene(maxAniso: number, isSoftwareGl = false): HouseBu
   reflectors.push({
     reflector: woodReflector,
     anchor: new THREE.Vector3(9.8, 0.2, -1.5),
-    maxDistance: 24,
+    maxDistance: 18,
   });
   group.add(woodReflector);
 
@@ -2071,17 +2083,8 @@ export function buildHouseScene(maxAniso: number, isSoftwareGl = false): HouseBu
   });
   group.add(hearth);
 
-  const fireLight = new THREE.PointLight(0xff8a32, 18, 13, 1.8);
+  const fireLight = new THREE.PointLight(0xff8a32, 20, 14, 1.75);
   fireLight.position.set(3.5, 1.3, -7.8);
-  if (!isSoftwareGl) {
-    fireLight.castShadow = true;
-    fireLight.shadow.mapSize.set(512, 512);
-    fireLight.shadow.camera.near = 0.4;
-    fireLight.shadow.camera.far = 13;
-    fireLight.shadow.bias = -0.0008;
-    fireLight.shadow.normalBias = 0.03;
-    fireLight.shadow.radius = 2.0;
-  }
   group.add(fireLight);
 
   // Wall clock above hearth with animated hands
@@ -2125,8 +2128,10 @@ export function buildHouseScene(maxAniso: number, isSoftwareGl = false): HouseBu
   barTop.position.set(3.2, 1.1, 0.05);
   barTop.castShadow = true;
   barTop.receiveShadow = true;
-  // Tinted glass bottles on bar (clearcoat glass reflecting warm lamps!)
+  // Tinted glass bottles on bar (shared geometry, clearcoat glass reflecting warm lamps!)
   const bottleColors = [0x2ea054, 0xe07b24, 0xbe2b2e, 0x2e76c4, 0xe6bf2e];
+  const bottleGeo = new THREE.CylinderGeometry(0.075, 0.09, 0.42, 20);
+  geometries.push(bottleGeo);
   for (let i = 0; i < 6; i++) {
     const bMat = new THREE.MeshPhysicalMaterial({
       color: bottleColors[i % bottleColors.length],
@@ -2136,7 +2141,8 @@ export function buildHouseScene(maxAniso: number, isSoftwareGl = false): HouseBu
       clearcoatRoughness: 0.05,
       envMapIntensity: 1.5,
     });
-    const bottle = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.09, 0.42, 28), bMat);
+    materials.push(bMat);
+    const bottle = new THREE.Mesh(bottleGeo, bMat);
     bottle.position.set(3.0 + (i % 2) * 0.25, 1.37, -1.6 + i * 0.62);
     bottle.castShadow = true;
     group.add(bottle);
@@ -2328,14 +2334,14 @@ export function buildHouseScene(maxAniso: number, isSoftwareGl = false): HouseBu
     textureHeight: reflRes,
     color: 0xeef5f8,
     shader: MirrorReflectorShader,
-    multisample: isSoftwareGl ? 0 : 4,
+    multisample: 0,
   });
   mirrorReflector.position.set(7.2, 1.72, 11.7);
   mirrorReflector.rotation.y = Math.PI;
   reflectors.push({
     reflector: mirrorReflector,
     anchor: new THREE.Vector3(7.2, 1.72, 11.7),
-    maxDistance: 15,
+    maxDistance: 12,
   });
 
   const mirrorFrameGeo = new THREE.BoxGeometry(mirrorW + 0.16, mirrorH + 0.16, 0.08);
@@ -2384,11 +2390,11 @@ export function buildHouseScene(maxAniso: number, isSoftwareGl = false): HouseBu
   geometries.push(tileReflGeo);
   const tileReflector = new Reflector(tileReflGeo, {
     clipBias: 0.004,
-    textureWidth: isSoftwareGl ? 192 : 1024,
-    textureHeight: isSoftwareGl ? 192 : 1024,
+    textureWidth: isSoftwareGl ? 192 : 512,
+    textureHeight: isSoftwareGl ? 192 : 512,
     color: 0xdce8f0,
     shader: WetTileReflectorShader,
-    multisample: isSoftwareGl ? 0 : 4,
+    multisample: 0,
   });
   tileReflector.rotation.x = -Math.PI / 2;
   tileReflector.position.set(9.0, 0.008, 9.0);
@@ -2402,7 +2408,7 @@ export function buildHouseScene(maxAniso: number, isSoftwareGl = false): HouseBu
   reflectors.push({
     reflector: tileReflector,
     anchor: new THREE.Vector3(9.0, 0.2, 9.0),
-    maxDistance: 14,
+    maxDistance: 12,
   });
 
   group.add(toiletBase, toiletTank, sinkPed, sinkBowl, mirrorFrame, mirrorReflector, tileReflector);
@@ -2437,18 +2443,19 @@ export function buildHouseScene(maxAniso: number, isSoftwareGl = false): HouseBu
     blending: THREE.AdditiveBlending,
     depthWrite: false,
   });
-  geometries.push(coneGeo);
-  materials.push(cordMat, bulbMat, coneMat, haloMat);
+  const pendantCordGeo = new THREE.CylinderGeometry(0.02, 0.02, 1.05, 10);
+  const pendantShadeGeo = new THREE.ConeGeometry(0.42, 0.3, 24, 1, true);
+  const pendantShadeMat = makeMat(0x3a281d, 0.42, 0.48, false, { side: THREE.DoubleSide });
+  const pendantBulbGeo = new THREE.SphereGeometry(0.11, 16, 16);
+  geometries.push(coneGeo, pendantCordGeo, pendantShadeGeo, pendantBulbGeo);
+  materials.push(cordMat, bulbMat, coneMat, haloMat, pendantShadeMat);
 
   pendantPositions.forEach(([px, pz]) => {
-    const cord = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 1.05, 16), cordMat);
+    const cord = new THREE.Mesh(pendantCordGeo, cordMat);
     cord.position.set(px, WALL_HEIGHT - 0.5, pz);
-    const shade = new THREE.Mesh(
-      new THREE.ConeGeometry(0.42, 0.3, 40, 1, true),
-      makeMat(0x3a281d, 0.42, 0.48, false, { side: THREE.DoubleSide }),
-    );
+    const shade = new THREE.Mesh(pendantShadeGeo, pendantShadeMat);
     shade.position.set(px, WALL_HEIGHT - 1.05, pz);
-    const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.11, 24, 24), bulbMat);
+    const bulb = new THREE.Mesh(pendantBulbGeo, bulbMat);
     bulb.position.set(px, WALL_HEIGHT - 1.14, pz);
 
     const halo = new THREE.Sprite(haloMat);

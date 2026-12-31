@@ -137,6 +137,12 @@ export class RatGameEngine {
   private lastTime = 0;
   private worldTime = 0;
   private snapshotAccum = 0;
+  private currentDpr = 1;
+  private maxDpr = 1.5;
+  private fpsAccumTime = 0;
+  private fpsFrameCount = 0;
+  private dprCooldown = 2.0;
+  private needsPausedRender = true;
 
   // Game state
   private phase: GamePhase = 'title';
@@ -180,7 +186,6 @@ export class RatGameEngine {
   private ratPings: Array<{ id: string; x: number; z: number; ttl: number; label: string }> = [];
   private particles: Particle[] = [];
   private particlePool: THREE.Mesh[] = [];
-  private particleMat!: THREE.MeshBasicMaterial;
   private particleGeo!: THREE.DodecahedronGeometry;
 
   // Input state
@@ -209,6 +214,7 @@ export class RatGameEngine {
   private boundPointerLockChange!: () => void;
   private boundPointerLockError!: () => void;
   private boundWheel!: (e: WheelEvent) => void;
+  private boundVisibilityChange!: () => void;
   private camZoomDist = 5.4;
 
   constructor(container: HTMLElement, onSnapshot: (snap: GameSnapshot) => void) {
@@ -242,10 +248,11 @@ export class RatGameEngine {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.22;
-    this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(Math.max(window.devicePixelRatio || 1, 1.5), 2.5),
-    );
+    this.maxDpr = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5);
+    this.currentDpr = this.maxDpr;
+    this.renderer.setPixelRatio(this.currentDpr);
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
+    this.renderer.shadowMap.autoUpdate = false;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.setSize(this.container.clientWidth || window.innerWidth, this.container.clientHeight || window.innerHeight);
 
@@ -268,9 +275,9 @@ export class RatGameEngine {
     const hemi = new THREE.HemisphereLight(0x9bc2f4, 0x5a371e, 0.56);
     this.scene.add(hemi);
 
-    // Cool-neutral moonlit directional key light casting razor-sharp 4K soft shadows
+    // Cool-neutral moonlit directional key light casting crisp soft PCF shadows
     // Frustum tightly centered over both the full house AND the muddy yard + parked delivery car!
-    const shadowSize = this.isSoftwareGl ? 1024 : 4096;
+    const shadowSize = this.isSoftwareGl ? 1024 : 2048;
     const key = new THREE.DirectionalLight(0xd8e6fa, 1.66);
     key.position.set(11, 19, 6);
     key.target.position.set(0.5, 0, -2.5);
@@ -284,9 +291,9 @@ export class RatGameEngine {
     key.shadow.camera.right = 16.5;
     key.shadow.camera.top = 19.5;
     key.shadow.camera.bottom = -16.5;
-    key.shadow.bias = -0.00015;
-    key.shadow.normalBias = 0.012;
-    key.shadow.radius = 2.2;
+    key.shadow.bias = -0.0002;
+    key.shadow.normalBias = 0.016;
+    key.shadow.radius = 2.0;
     key.shadow.camera.updateProjectionMatrix();
     this.scene.add(key);
 
@@ -297,14 +304,14 @@ export class RatGameEngine {
     this.scene.add(interiorSpot.target);
     if (!this.isSoftwareGl) {
       interiorSpot.castShadow = true;
-      interiorSpot.shadow.mapSize.width = 2048;
-      interiorSpot.shadow.mapSize.height = 2048;
+      interiorSpot.shadow.mapSize.width = 1024;
+      interiorSpot.shadow.mapSize.height = 1024;
       interiorSpot.shadow.camera.near = 1.2;
       interiorSpot.shadow.camera.far = 22;
       interiorSpot.shadow.focus = 0.85;
-      interiorSpot.shadow.bias = -0.00018;
-      interiorSpot.shadow.normalBias = 0.014;
-      interiorSpot.shadow.radius = 2.6;
+      interiorSpot.shadow.bias = -0.00022;
+      interiorSpot.shadow.normalBias = 0.018;
+      interiorSpot.shadow.radius = 2.2;
       interiorSpot.shadow.camera.updateProjectionMatrix();
     }
     this.scene.add(interiorSpot);
@@ -362,7 +369,6 @@ export class RatGameEngine {
 
   private initParticles(): void {
     this.particleGeo = new THREE.DodecahedronGeometry(0.1, 0);
-    this.particleMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
     for (let i = 0; i < 64; i++) {
       const mat = new THREE.MeshBasicMaterial({ color: 0xffd166 });
       const m = new THREE.Mesh(this.particleGeo, mat);
@@ -419,7 +425,10 @@ export class RatGameEngine {
   private clearRatsAndTraps(): void {
     this.rats.forEach((r) => this.scene.remove(r.rig.group));
     this.rats = [];
-    this.traps.forEach((t) => this.scene.remove(t.rig.group));
+    this.traps.forEach((t) => {
+      this.scene.remove(t.rig.group);
+      (t.rig.ring.material as THREE.Material).dispose();
+    });
     this.traps = [];
     this.ratPings = [];
     this.cagedCount = 0;
@@ -543,6 +552,7 @@ export class RatGameEngine {
     } else if (phase === 'paused') {
       if (this.phase === 'playing') {
         this.phase = 'paused';
+        this.needsPausedRender = true;
         this.releasePointerLock();
       }
     } else if (phase === 'playing') {
@@ -807,7 +817,9 @@ export class RatGameEngine {
   private removeTrap(id: string): void {
     const idx = this.traps.findIndex((t) => t.id === id);
     if (idx === -1) return;
-    this.scene.remove(this.traps[idx].rig.group);
+    const trap = this.traps[idx];
+    this.scene.remove(trap.rig.group);
+    (trap.rig.ring.material as THREE.Material).dispose();
     this.traps.splice(idx, 1);
   }
 
@@ -1416,21 +1428,24 @@ export class RatGameEngine {
     // Animated planar puddle water ripples in the Muddy Yard
     this.house.puddleTimeUniform.value = this.worldTime;
 
-    // Gentle glistening diagonal night rain drizzle across the courtyard & puddles
-    const rainPos = this.house.rainLines.geometry.attributes.position as THREE.BufferAttribute;
-    const fall = dt * 11.5;
-    for (let i = 0; i < rainPos.count; i += 2) {
-      let y0 = rainPos.getY(i) - fall;
-      let y1 = rainPos.getY(i + 1) - fall;
-      if (y1 < -0.25) {
-        const dropLen = y0 - y1;
-        y0 = 8.8 + (i % 7) * 0.28;
-        y1 = y0 - dropLen;
+    // Animate diagonal night rain only when near the courtyard entrance/yard
+    if (this.camera.position.z < 1.5 && this.camera.position.x > -1.0) {
+      const rainPos = this.house.rainLines.geometry.attributes.position as THREE.BufferAttribute;
+      const arr = rainPos.array as Float32Array;
+      const fall = dt * 11.5;
+      for (let i = 0; i < arr.length; i += 6) {
+        let y0 = arr[i + 1] - fall;
+        let y1 = arr[i + 4] - fall;
+        if (y1 < -0.25) {
+          const dropLen = y0 - y1;
+          y0 = 8.8 + ((i / 6) % 7) * 0.28;
+          y1 = y0 - dropLen;
+        }
+        arr[i + 1] = y0;
+        arr[i + 4] = y1;
       }
-      rainPos.setY(i, y0);
-      rainPos.setY(i + 1, y1);
+      rainPos.needsUpdate = true;
     }
-    rainPos.needsUpdate = true;
 
     // Gentle floating interior dust motes & outdoor yard fireflies
     this.house.ambientDust.position.y = Math.sin(this.worldTime * 0.45) * 0.14;
@@ -1498,14 +1513,54 @@ export class RatGameEngine {
   private loop = (): void => {
     if (this.disposed) return;
 
+    // Skip rendering while browser tab is hidden to conserve GPU/battery
+    if (document.hidden) {
+      this.lastTime = performance.now();
+      this.frameId = window.setTimeout(this.loop, 250);
+      return;
+    }
+
     const now = performance.now();
     const rawDt = (now - this.lastTime) / 1000;
     this.lastTime = now;
     const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
 
+    // Smooth adaptive pixel ratio scaling (no UI clutter, keeps 60 FPS across weak & strong GPUs)
+    if (!this.isSoftwareGl && this.phase === 'playing') {
+      this.fpsAccumTime += Math.min(rawDt, 0.25);
+      this.fpsFrameCount++;
+      if (this.dprCooldown > 0) this.dprCooldown -= dt;
+      if (this.fpsAccumTime >= 1.2 && this.dprCooldown <= 0) {
+        const avgFps = this.fpsFrameCount / this.fpsAccumTime;
+        this.fpsAccumTime = 0;
+        this.fpsFrameCount = 0;
+        let nextDpr = this.currentDpr;
+        if (avgFps < 42 && this.currentDpr > 0.85) {
+          nextDpr = Math.max(0.85, this.currentDpr - 0.15);
+        } else if (avgFps > 56 && this.currentDpr < this.maxDpr) {
+          nextDpr = Math.min(this.maxDpr, this.currentDpr + 0.15);
+        }
+        if (Math.abs(nextDpr - this.currentDpr) > 0.01) {
+          this.currentDpr = nextDpr;
+          this.renderer.setPixelRatio(this.currentDpr);
+          this.dprCooldown = 2.0;
+        }
+      }
+    }
+
+    if (this.phase === 'paused') {
+      if (this.needsPausedRender) {
+        this.needsPausedRender = false;
+        this.renderer.shadowMap.needsUpdate = !this.isSoftwareGl;
+        this.renderer.render(this.scene, this.camera);
+      }
+      this.frameId = requestAnimationFrame(this.loop);
+      return;
+    }
+
     if (this.hitstopTimer > 0) {
       this.hitstopTimer -= dt;
-    } else if (this.phase !== 'paused') {
+    } else {
       this.worldTime += dt;
       if (this.eventBannerTimer > 0) {
         this.eventBannerTimer -= dt;
@@ -1540,6 +1595,10 @@ export class RatGameEngine {
     for (let i = 0; i < this.house.reflectors.length; i++) {
       const ref = this.house.reflectors[i];
       ref.reflector.visible = this.camera.position.distanceToSquared(ref.anchor) <= ref.maxDistance * ref.maxDistance;
+    }
+    // Bake shadow maps strictly once per frame (never re-rendered inside planar Reflector passes!)
+    if (!this.isSoftwareGl) {
+      this.renderer.shadowMap.needsUpdate = true;
     }
     this.renderer.render(this.scene, this.camera);
 
@@ -1595,8 +1654,13 @@ export class RatGameEngine {
       markers.push({ id: p.id, x: p.x, z: p.z, kind: 'rat-ping', label: p.label, ttl: p.ttl });
     }
 
-    const cagedNames = this.rats.filter((r) => r.state === 'caged').map((r) => r.profile.name);
-    const activeRatsCount = this.rats.filter((r) => r.state !== 'caged').length;
+    const cagedNames: string[] = [];
+    let activeRatsCount = 0;
+    for (let i = 0; i < this.rats.length; i++) {
+      const r = this.rats[i];
+      if (r.state === 'caged') cagedNames.push(r.profile.name);
+      else activeRatsCount++;
+    }
 
     this.onSnapshot({
       phase: this.phase,
@@ -1648,10 +1712,18 @@ export class RatGameEngine {
       const h = Math.max(1, this.container.clientHeight || window.innerHeight);
       this.camera.aspect = w / h;
       this.camera.updateProjectionMatrix();
-      this.renderer.setPixelRatio(
-        this.isSoftwareGl ? 1 : Math.min(Math.max(window.devicePixelRatio || 1, 1.5), 2.5),
-      );
+      this.maxDpr = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5);
+      this.currentDpr = Math.min(this.currentDpr, this.maxDpr);
+      this.renderer.setPixelRatio(this.currentDpr);
       this.renderer.setSize(w, h);
+      this.needsPausedRender = true;
+    };
+
+    this.boundVisibilityChange = () => {
+      if (!document.hidden) {
+        this.lastTime = performance.now();
+        this.needsPausedRender = true;
+      }
     };
 
     this.boundKeyDown = (e: KeyboardEvent) => {
@@ -1812,6 +1884,7 @@ export class RatGameEngine {
     canvas.addEventListener('wheel', this.boundWheel, { passive: true });
     document.addEventListener('pointerlockchange', this.boundPointerLockChange);
     document.addEventListener('pointerlockerror', this.boundPointerLockError);
+    document.addEventListener('visibilitychange', this.boundVisibilityChange);
     this.updateCanvasCursor();
   }
 
@@ -1833,13 +1906,15 @@ export class RatGameEngine {
     canvas.removeEventListener('wheel', this.boundWheel);
     document.removeEventListener('pointerlockchange', this.boundPointerLockChange);
     document.removeEventListener('pointerlockerror', this.boundPointerLockError);
+    document.removeEventListener('visibilitychange', this.boundVisibilityChange);
 
     this.house.reflectors.forEach((r) => r.reflector.dispose());
     this.house.disposables.geometries.forEach((g) => g.dispose());
     this.house.disposables.materials.forEach((m) => m.dispose());
     this.house.disposables.textures.forEach((t) => t.dispose());
     this.particleGeo.dispose();
-    this.particleMat.dispose();
+    this.particlePool.forEach((p) => (p.material as THREE.Material).dispose());
+    this.particles.forEach((p) => (p.mesh.material as THREE.Material).dispose());
     this.shadowTex.dispose();
     this.furTex.bumpMap.dispose();
     this.furTex.roughnessMap.dispose();
