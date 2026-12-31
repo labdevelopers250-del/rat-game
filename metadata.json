@@ -1,0 +1,6 @@
+{
+  "name": "Rat Catcher House",
+  "description": "An interactive 3D house exploration game inspired by Rat Game where you hunt mischievous rats with nets, cheese traps, and brooms — plus AI strategy planning and photo-to-video animation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
